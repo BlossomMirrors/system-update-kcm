@@ -2,7 +2,7 @@
 set -e
 
 PACKAGE_NAME=blossom-kcm-software-update
-VERSION=${VERSION:-0.4.0}
+VERSION=${VERSION:-0.4.1}
 RELEASE=${RELEASE:-1}
 BUILDROOT=$(pwd)/rpmbuild
 SPECS_DIR=$BUILDROOT/SPECS
@@ -72,6 +72,7 @@ DESTDIR=%{buildroot} ninja -C build install
 %{_datadir}/kservices6/kcm_software_update.json
 %{_libdir}/libexec/kcm_software_update_helper
 %{_datadir}/dbus-1/services/org.blossomos.SoftwareUpdateHelper.service
+%{_sysconfdir}/xdg/autostart/org.blossomos.SoftwareUpdateHelper.desktop
 
 %changelog
 * $(LANG=C date +"%a %b %d %Y") Leonie Ain <me@koyu.space> - $VERSION-$RELEASE

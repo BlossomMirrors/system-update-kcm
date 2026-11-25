@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Software Update Helper
+Comment=Shows progress of automatic system updates
+Exec=@KDE_INSTALL_FULL_LIBEXECDIR@/kcm_software_update_helper --resident
+Icon=system-software-update
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2

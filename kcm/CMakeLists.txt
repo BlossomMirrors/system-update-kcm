@@ -90,6 +90,12 @@ configure_file(helper/org.blossomos.SoftwareUpdateHelper.service.in
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/org.blossomos.SoftwareUpdateHelper.service
     DESTINATION ${KDE_INSTALL_DBUSSERVICEDIR})
 
+# Resident instance that follows automatic and peer to peer updates
+configure_file(helper/org.blossomos.SoftwareUpdateHelper.desktop.in
+    ${CMAKE_CURRENT_BINARY_DIR}/org.blossomos.SoftwareUpdateHelper.desktop @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/org.blossomos.SoftwareUpdateHelper.desktop
+    DESTINATION ${KDE_INSTALL_AUTOSTARTDIR})
+
 target_link_libraries(kcm_software_update
     PRIVATE
         Qt6::Core

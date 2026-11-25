@@ -2,12 +2,14 @@
 #include "../rpmostreetransaction.h"
 
 #include <QCoreApplication>
+#include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
 #include <QDBusServiceWatcher>
+#include <QDBusVariant>
 #include <QFile>
 #include <QRegularExpression>
 #include <QTextStream>
@@ -17,6 +19,18 @@
 static constexpr auto RPMOSTREE_SERVICE   = "org.projectatomic.rpmostree1";
 static constexpr auto RPMOSTREE_OS_PATH   = "/org/projectatomic/rpmostree1/default";
 static constexpr auto RPMOSTREE_OS_IFACE  = "org.projectatomic.rpmostree1.OS";
+static constexpr auto RPMOSTREE_SYSROOT_PATH  = "/org/projectatomic/rpmostree1/Sysroot";
+static constexpr auto RPMOSTREE_SYSROOT_IFACE = "org.projectatomic.rpmostree1.Sysroot";
+static constexpr auto PROPS_IFACE         = "org.freedesktop.DBus.Properties";
+static constexpr auto SYSTEMD_SERVICE     = "org.freedesktop.systemd1";
+static constexpr auto SYSTEMD_UNIT_IFACE  = "org.freedesktop.systemd1.Unit";
+static constexpr auto AUTO_SERVICE_PATH   =
+    "/org/freedesktop/systemd1/unit/rpm_2dostreed_2dautomatic_2eservice";
+static constexpr auto AUTO_TIMER_PATH     =
+    "/org/freedesktop/systemd1/unit/rpm_2dostreed_2dautomatic_2etimer";
+static constexpr auto P2P_SERVICE         = "org.blossomos.P2pUpdated1";
+static constexpr auto P2P_PATH            = "/org/blossomos/P2pUpdated1";
+static constexpr auto P2P_IFACE           = "org.blossomos.P2pUpdated1";
 static constexpr auto TXN_CONN_NAME       = "kcm-helper-rpmostree-txn";
 static constexpr auto ABANDON_CONN_NAME   = "kcm-helper-rpmostree-abandoned";
 static constexpr auto JOBVIEW_SERVICE      = "org.kde.JobViewServer";
@@ -32,6 +46,86 @@ static constexpr int CANCEL_TIMEOUT_MS = 20 * 1000;
 static constexpr int POLKIT_TIMEOUT_MS = 10 * 60 * 1000;
 // Speed samples needed before a remaining time estimate is trusted
 static constexpr int MIN_SPEED_SAMPLES = 3;
+// Collapse bursts of daemon property changes into one look
+static constexpr int SYSROOT_DEBOUNCE_MS = 500;
+// Leave the session some room to settle before staging a mirrored image
+static constexpr int MIRROR_LOGIN_DELAY_MS = 60 * 1000;
+static constexpr int MIRROR_DEBOUNCE_MS = 5 * 1000;
+
+static QString readOsName()
+{
+    QFile f(QStringLiteral("/etc/os-release"));
+    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        QTextStream in(&f);
+        const QString prefix = QStringLiteral("PRETTY_NAME=");
+        while (!in.atEnd()) {
+            const QString line = in.readLine().trimmed();
+            if (!line.startsWith(prefix))
+                continue;
+            QString value = line.mid(prefix.size());
+            if (value.size() >= 2 && (value.startsWith(QLatin1Char('"'))
+                                      || value.startsWith(QLatin1Char('\''))))
+                value = value.mid(1, value.size() - 2);
+            if (!value.isEmpty())
+                return value;
+        }
+    }
+    return QStringLiteral("Linux");
+}
+
+static QDBusMessage getAllCall(const char *service, const char *path, const char *iface)
+{
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QLatin1String(service), QLatin1String(path),
+        QLatin1String(PROPS_IFACE), QStringLiteral("GetAll"));
+    msg.setArguments({QLatin1String(iface)});
+    return msg;
+}
+
+static QDBusMessage getCall(const char *service, const char *path,
+                            const char *iface, const QString &property)
+{
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QLatin1String(service), QLatin1String(path),
+        QLatin1String(PROPS_IFACE), QStringLiteral("Get"));
+    msg.setArguments({QLatin1String(iface), property});
+    return msg;
+}
+
+// Deployments come as aa{sv}, nested maps stay QDBusArgument until demarshalled
+static QList<QVariantMap> parseDeployments(const QVariant &value)
+{
+    QList<QVariantMap> deployments;
+    if (!value.canConvert<QDBusArgument>())
+        return deployments;
+    const QDBusArgument arg = qvariant_cast<QDBusArgument>(value);
+    arg.beginArray();
+    while (!arg.atEnd()) {
+        QVariantMap map;
+        arg >> map;
+        deployments.append(map);
+    }
+    arg.endArray();
+    return deployments;
+}
+
+static QString manifestDigest(const QVariantMap &deployment)
+{
+    const QVariant v = deployment.value(QStringLiteral("base-commit-meta"));
+    if (!v.canConvert<QDBusArgument>())
+        return {};
+    QVariantMap meta;
+    qvariant_cast<QDBusArgument>(v) >> meta;
+    return meta.value(QStringLiteral("ostree.manifest-digest")).toString();
+}
+
+// Strip the ostree transport, e.g. ostree-image-signed:docker://host/repo:tag
+static QString imageRef(const QVariantMap &deployment)
+{
+    const QString ref = deployment.value(QStringLiteral("container-image-reference")).toString();
+    const int idx = ref.indexOf(QLatin1String("://"));
+    return idx >= 0 ? ref.mid(idx + 3) : ref;
+}
 
 // Extract the last parenthesized human readable size from a daemon message
 static quint64 parseSizeSuffix(const QString &text)
@@ -132,6 +226,38 @@ UpdateHelper::UpdateHelper(QObject *parent)
         if (m_running && m_txnIface)
             finish(false, i18n("The update service stopped unexpectedly"));
     });
+
+    m_sysrootTimer.setSingleShot(true);
+    m_sysrootTimer.setInterval(SYSROOT_DEBOUNCE_MS);
+    connect(&m_sysrootTimer, &QTimer::timeout, this, &UpdateHelper::checkSysroot);
+
+    m_mirrorTimer.setSingleShot(true);
+    connect(&m_mirrorTimer, &QTimer::timeout, this, &UpdateHelper::checkMirroredImage);
+}
+
+void UpdateHelper::setResident(bool resident)
+{
+    if (m_resident == resident || !resident)
+        return;
+    m_resident = true;
+    m_quitTimer.stop();
+
+    QDBusConnection sys = QDBusConnection::systemBus();
+    sys.connect(QLatin1String(RPMOSTREE_SERVICE), QLatin1String(RPMOSTREE_SYSROOT_PATH),
+                QLatin1String(PROPS_IFACE), QStringLiteral("PropertiesChanged"),
+                this, SLOT(onSysrootPropertiesChanged(QString,QVariantMap,QStringList)));
+    sys.connect(QLatin1String(P2P_SERVICE), QLatin1String(P2P_PATH),
+                QLatin1String(PROPS_IFACE), QStringLiteral("PropertiesChanged"),
+                this, SLOT(onP2pPropertiesChanged(QString,QVariantMap,QStringList)));
+
+    // An automatic update may already be underway at login
+    m_sysrootTimer.start();
+    m_mirrorTimer.start(MIRROR_LOGIN_DELAY_MS);
+}
+
+void UpdateHelper::StayResident()
+{
+    setResident(true);
 }
 
 UpdateHelper::~UpdateHelper()
@@ -148,6 +274,7 @@ void UpdateHelper::Upgrade(const QString &osName, const QString &version,
 
     m_quitTimer.stop();
     m_running = true;
+    m_attached = false;
     m_applying = false;
     m_cancelRequested = false;
     m_percent = 0;
@@ -251,6 +378,16 @@ void UpdateHelper::beginTransaction(const QString &address)
         QDBusConnection::connectToPeer(address, QLatin1String(TXN_CONN_NAME));
     m_txnConnectionName = QLatin1String(TXN_CONN_NAME);
     if (!conn.isConnected()) {
+        if (m_attached) {
+            // Not ours to report on, the timer's own unit logs the outcome
+            cleanupTransaction();
+            m_running = false;
+            m_attached = false;
+            emitState();
+            if (!m_resident)
+                m_quitTimer.start();
+            return;
+        }
         finish(false, i18n("Failed to connect to rpm-ostree transaction"));
         return;
     }
@@ -268,6 +405,7 @@ void UpdateHelper::beginTransaction(const QString &address)
     connect(m_txnIface, &RpmOstreeTransaction::Finished,
             this, &UpdateHelper::onTxnFinished);
 
+    // Joining a running transaction only replays Finished if it already ended
     m_txnIface->start();
     if (m_cancelRequested) {
         m_txnIface->cancel();
@@ -287,12 +425,196 @@ void UpdateHelper::finish(bool success, const QString &errorMessage)
     closeJobView(cancelled ? i18n("The update was cancelled") : effectiveError);
     cleanupTransaction();
     m_running = false;
+    m_attached = false;
     m_applying = false;
     m_cancelRequested = false;
     m_etaSeconds = -1;
     emitState();
     Q_EMIT Finished(success && !cancelled, cancelled, effectiveError);
-    m_quitTimer.start();
+    if (!m_resident)
+        m_quitTimer.start();
+}
+
+void UpdateHelper::onSysrootPropertiesChanged(const QString &iface, const QVariantMap &changed,
+                                              const QStringList &invalidated)
+{
+    Q_UNUSED(changed);
+    Q_UNUSED(invalidated);
+    if (iface == QLatin1String(RPMOSTREE_SYSROOT_IFACE))
+        m_sysrootTimer.start();
+}
+
+/*  The timer runs `rpm-ostree upgrade --trigger-automatic-update-policy`,
+ *  which shows up as an AutomaticUpdateTrigger transaction. The KCM's own
+ *  checks use the same method, so it only counts while the timer's service
+ *  is running.
+*/
+void UpdateHelper::checkSysroot()
+{
+    auto *w = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(
+        getAllCall(RPMOSTREE_SERVICE, RPMOSTREE_SYSROOT_PATH, RPMOSTREE_SYSROOT_IFACE)), this);
+    connect(w, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
+        watcher->deleteLater();
+        QDBusPendingReply<QVariantMap> reply = *watcher;
+        if (reply.isError())
+            return;
+        const QVariantMap props = reply.value();
+
+        QString method;
+        const QVariant active = props.value(QStringLiteral("ActiveTransaction"));
+        if (active.canConvert<QDBusArgument>()) {
+            const QDBusArgument arg = qvariant_cast<QDBusArgument>(active);
+            QString sender, path;
+            arg.beginStructure();
+            arg >> method >> sender >> path;
+            arg.endStructure();
+        }
+        const QString address = props.value(QStringLiteral("ActiveTransactionPath")).toString();
+
+        if (method.isEmpty()) {
+            // A finished transaction may have staged what the mirror holds
+            if (!m_running && !m_mirrorTimer.isActive())
+                m_mirrorTimer.start(MIRROR_DEBOUNCE_MS);
+            return;
+        }
+        if (m_running || address.isEmpty() || address == m_lastAttachedAddress
+            || method != QLatin1String("AutomaticUpdateTrigger")
+            || props.value(QStringLiteral("AutomaticUpdatePolicy")).toString()
+                   != QLatin1String("stage"))
+            return;
+
+        auto *uw = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(
+            getCall(SYSTEMD_SERVICE, AUTO_SERVICE_PATH, SYSTEMD_UNIT_IFACE,
+                    QStringLiteral("ActiveState"))), this);
+        connect(uw, &QDBusPendingCallWatcher::finished, this,
+                [this, address](QDBusPendingCallWatcher *unitWatcher) {
+            unitWatcher->deleteLater();
+            QDBusPendingReply<QDBusVariant> state = *unitWatcher;
+            if (state.isError())
+                return;
+            const QString s = state.value().variant().toString();
+            if (s == QLatin1String("active") || s == QLatin1String("activating"))
+                attachAutomatic(address);
+        });
+    });
+}
+
+void UpdateHelper::attachAutomatic(const QString &address)
+{
+    if (m_running)
+        return;
+    m_lastAttachedAddress = address;
+
+    m_quitTimer.stop();
+    m_running = true;
+    m_attached = true;
+    m_applying = false;
+    m_cancelRequested = false;
+    m_percent = 0;
+    m_hasPercent = false;
+    m_message.clear();
+    m_log.clear();
+    m_osName = readOsName();
+    m_version.clear();
+    m_expectedBytes = 0;
+    m_downloadedBytes = 0;
+    m_etaSeconds = -1;
+    ++m_generation;
+    emitState();
+    beginTransaction(address);
+}
+
+void UpdateHelper::onP2pPropertiesChanged(const QString &iface, const QVariantMap &changed,
+                                          const QStringList &invalidated)
+{
+    if (iface != QLatin1String(P2P_IFACE))
+        return;
+    const bool relevant = !invalidated.isEmpty()
+        || changed.contains(QStringLiteral("State"))
+        || changed.contains(QStringLiteral("MirroredDigest"));
+    // Never push an already scheduled first look at login forward
+    if (relevant && !m_mirrorTimer.isActive())
+        m_mirrorTimer.start(MIRROR_DEBOUNCE_MS);
+}
+
+/*  p2pupdated keeps a verified copy of the newest image in its store. When
+ *  that image is not deployed yet and automatic updates are on, staging it
+ *  now pulls from the local store instead of waiting for the next timer run.
+*/
+void UpdateHelper::checkMirroredImage()
+{
+    if (!m_resident || m_running)
+        return;
+
+    QDBusMessage msg = getAllCall(P2P_SERVICE, P2P_PATH, P2P_IFACE);
+    // Do not start the daemon just to ask, it is off when not running
+    msg.setAutoStartService(false);
+    auto *w = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(msg), this);
+    connect(w, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
+        watcher->deleteLater();
+        QDBusPendingReply<QVariantMap> reply = *watcher;
+        if (reply.isError())
+            return;
+        const QVariantMap props = reply.value();
+        // A pass still running may not have recorded the newest image yet
+        if (!props.value(QStringLiteral("Enabled")).toBool()
+            || props.value(QStringLiteral("State")).toString() != QLatin1String("idle"))
+            return;
+        const QString digest = props.value(QStringLiteral("MirroredDigest")).toString();
+        const QString ref = props.value(QStringLiteral("MirroredRef")).toString();
+        if (digest.isEmpty() || ref.isEmpty() || digest == m_lastMirroredDigest)
+            return;
+
+        auto *tw = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(
+            getCall(SYSTEMD_SERVICE, AUTO_TIMER_PATH, SYSTEMD_UNIT_IFACE,
+                    QStringLiteral("ActiveState"))), this);
+        connect(tw, &QDBusPendingCallWatcher::finished, this,
+                [this, digest, ref](QDBusPendingCallWatcher *timerWatcher) {
+            timerWatcher->deleteLater();
+            QDBusPendingReply<QDBusVariant> state = *timerWatcher;
+            // Same meaning as the automatic updates switch in the KCM
+            if (state.isError() || state.value().variant().toString() != QLatin1String("active"))
+                return;
+            applyMirroredImage(digest, ref);
+        });
+    });
+}
+
+void UpdateHelper::applyMirroredImage(const QString &digest, const QString &ref)
+{
+    auto *w = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(
+        getAllCall(RPMOSTREE_SERVICE, RPMOSTREE_SYSROOT_PATH, RPMOSTREE_SYSROOT_IFACE)), this);
+    connect(w, &QDBusPendingCallWatcher::finished, this,
+            [this, digest, ref](QDBusPendingCallWatcher *watcher) {
+        watcher->deleteLater();
+        QDBusPendingReply<QVariantMap> reply = *watcher;
+        if (reply.isError() || m_running)
+            return;
+        const QVariantMap props = reply.value();
+        if (props.value(QStringLiteral("AutomaticUpdatePolicy")).toString()
+            != QLatin1String("stage"))
+            return;
+        // Busy with something else; its end brings us back here
+        if (!props.value(QStringLiteral("ActiveTransactionPath")).toString().isEmpty())
+            return;
+
+        const QList<QVariantMap> deployments =
+            parseDeployments(props.value(QStringLiteral("Deployments")));
+        if (deployments.isEmpty())
+            return;
+        // The first deployment boots next and is what an upgrade builds on
+        if (imageRef(deployments.first()) != ref)
+            return;
+        for (const QVariantMap &dep : deployments) {
+            // Already booted, staged or kept as rollback
+            if (manifestDigest(dep) == digest)
+                return;
+        }
+
+        // Only try each mirrored image once, a failure waits for the timer
+        m_lastMirroredDigest = digest;
+        Upgrade(readOsName(), QString(), 0);
+    });
 }
 
 void UpdateHelper::cleanupTransaction()
