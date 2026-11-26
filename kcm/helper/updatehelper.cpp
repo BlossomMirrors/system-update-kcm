@@ -405,14 +405,37 @@ void UpdateHelper::beginTransaction(const QString &address)
     connect(m_txnIface, &RpmOstreeTransaction::Finished,
             this, &UpdateHelper::onTxnFinished);
 
-    // Joining a running transaction only replays Finished if it already ended
-    m_txnIface->start();
-    if (m_cancelRequested) {
-        m_txnIface->cancel();
-        return;
-    }
-    openJobView();
-    startDiskProgress();
+    // The timer runs as root, so rpm-ostreed may reject this user's progress connection after connectToPeer succeeds. Check Start before advertising an attached transaction or opening a job notification.
+    const quint64 generation = m_generation;
+    auto *w = new QDBusPendingCallWatcher(m_txnIface->start(), this);
+    connect(w, &QDBusPendingCallWatcher::finished, this,
+            [this, generation](QDBusPendingCallWatcher *watcher) {
+        watcher->deleteLater();
+        QDBusPendingReply<> reply = *watcher;
+        if (generation != m_generation || !m_running || !m_txnIface)
+            return;
+        if (reply.isError()) {
+            if (m_attached) {
+                // The timer owns this transaction and reports its result.
+                cleanupTransaction();
+                m_running = false;
+                m_attached = false;
+                if (!m_resident)
+                    m_quitTimer.start();
+            } else {
+                finish(false, reply.error().message());
+            }
+            return;
+        }
+        if (m_attached)
+            emitState();
+        if (m_cancelRequested) {
+            m_txnIface->cancel();
+            return;
+        }
+        openJobView();
+        startDiskProgress();
+    });
 }
 
 void UpdateHelper::finish(bool success, const QString &errorMessage)
@@ -520,7 +543,6 @@ void UpdateHelper::attachAutomatic(const QString &address)
     m_downloadedBytes = 0;
     m_etaSeconds = -1;
     ++m_generation;
-    emitState();
     beginTransaction(address);
 }
 
